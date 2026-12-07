@@ -1,0 +1,12 @@
+{
+  "author": {
+    "name": "onX",
+    "url": "https://github.com/onXmaps"
+  },
+  "description": "onX fork of ajevans99/swift-json-schema: type-safe JSON Schema generation and validation in Swift.",
+  "licenseURL": "https://github.com/onXmaps/swift-json-schema/blob/main/LICENSE",
+  "readmeURL": "https://github.com/onXmaps/swift-json-schema/blob/main/README.md",
+  "repositoryURLs": [
+    "https://github.com/onXmaps/swift-json-schema"
+  ]
+}

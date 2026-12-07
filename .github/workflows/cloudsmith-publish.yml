@@ -1,0 +1,168 @@
+name: Publish to Cloudsmith
+
+# onX fork only: publishes a tagged release of this package to onX's private
+# Cloudsmith Swift package registry as `onxmaps.swift-json-schema`, so
+# consumers can depend on it with `.package(id:)` instead of a GitHub URL.
+#
+# Run it by hand with the tag to publish (e.g. v0.13.1). The tag's source is
+# what gets published; the package metadata comes from the commit this
+# workflow runs on, so older tags that predate package-metadata.json still
+# publish. GitHub's "Sync fork" does not copy tags, so after syncing with
+# upstream, push the upstream release tag to this fork before running this.
+#
+# Only runs from main can publish, and only a tag whose commit is already on
+# main: nothing reaches the registry without going through this fork's main
+# first (a PR here, or "Sync fork" for upstream code).
+#
+# Registry versions are immutable: a version that is already published
+# cannot be published again.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.13.1)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudsmith-publish
+  cancel-in-progress: false
+
+env:
+  REGISTRY_URL: https://swift.pkg.onxmaps.com/onx-swift-registry
+  PACKAGE_SCOPE: onxmaps
+  PACKAGE_NAME: swift-json-schema
+
+jobs:
+  # ── Job 1: Check the run and the tag, and turn the tag into a version ──
+  # Later jobs check out the commit resolved here, not the tag, so moving the
+  # tag mid-run can't change what gets tested and published.
+  resolve-version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.tag.outputs.sha }}
+    steps:
+      - name: Require a run from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Publish only from main (this run is on $GITHUB_REF)"
+          exit 1
+      - id: version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$TAG' is not a semantic version (expected vX.Y.Z)"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Publishing $PACKAGE_SCOPE.$PACKAGE_NAME $VERSION from $TAG"
+      # Full history and tags, to check the tag's commit against main.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Require the tag's commit to be on main
+        id: tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ! SHA=$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}"); then
+            echo "::error::Tag '$TAG' does not exist in this repository"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "::error::Tag '$TAG' ($SHA) is not on main; merge or sync it into main first"
+            exit 1
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Tag $TAG is $SHA, which is on main"
+
+  # ── Job 2: Run tests on the tag ──
+  test:
+    name: Unit Tests
+    needs: resolve-version
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve-version.outputs.sha }}
+          submodules: recursive
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "26.1.1"
+      - run: swift test
+
+  # ── Job 3: Publish to the Cloudsmith Swift package registry ──
+  publish:
+    name: Publish to Cloudsmith
+    needs: [resolve-version, test]
+    # Also checked in resolve-version; repeated here so the job that holds
+    # the Cloudsmith key never starts off main.
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    permissions:
+      contents: read
+      id-token: write # Request the OIDC token used to mint a Cloudsmith key
+    steps:
+      # Test targets copy the git-submodule test suites as resources, so the
+      # published source archive needs them checked out.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve-version.outputs.sha }}
+          submodules: recursive
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "26.1.1"
+      # Take the metadata from the commit this workflow runs on, not the tag.
+      - name: Fetch package metadata
+        run: |
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git show "${{ github.sha }}:package-metadata.json" > "$RUNNER_TEMP/package-metadata.json"
+          cat "$RUNNER_TEMP/package-metadata.json"
+      # Mints a short-lived CLOUDSMITH_API_KEY into the job env via OIDC
+      # federation, so no static Cloudsmith token is stored on this repo.
+      - name: Authenticate with Cloudsmith via OIDC
+        uses: onXmaps/cloudsmith-oidc-auth@v1
+        with:
+          CLOUDSMITH_ORG_SLUG: ${{ vars.CLOUDSMITH_ORG_SLUG }}
+          CLOUDSMITH_USER: ${{ vars.CLOUDSMITH_USER }}
+      - name: Log in to the Swift package registry
+        run: |
+          swift package-registry login "$REGISTRY_URL" \
+            --token "$CLOUDSMITH_API_KEY"
+      - name: Publish
+        id: publish
+        continue-on-error: true
+        run: |
+          swift package-registry publish \
+            "$PACKAGE_SCOPE.$PACKAGE_NAME" \
+            "${{ needs.resolve-version.outputs.version }}" \
+            --url "$REGISTRY_URL" \
+            --metadata-path "$RUNNER_TEMP/package-metadata.json"
+      - name: Verify publish landed
+        env:
+          VER: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          for i in 1 2 3 4 5; do
+            status=$(curl -sS -o /dev/null -w "%{http_code}" \
+              -H "Authorization: Bearer $CLOUDSMITH_API_KEY" \
+              -H "Accept: application/vnd.swift.registry.v1+json" \
+              "$REGISTRY_URL/$PACKAGE_SCOPE/$PACKAGE_NAME/$VER" \
+              || true)
+            status=${status:-000}
+            echo "Attempt $i: HTTP $status"
+            if [ "$status" = "200" ]; then
+              echo "$PACKAGE_SCOPE.$PACKAGE_NAME $VER is published"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Package not visible at registry after publish; failing job."
+          echo "Publish step outcome was: ${{ steps.publish.outcome }}"
+          exit 1
